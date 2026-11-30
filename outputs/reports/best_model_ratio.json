@@ -1,1 +1,1 @@
-{"best_on_validation": "gradient_boosting"}
+{"best_on_validation": "xgboost"}

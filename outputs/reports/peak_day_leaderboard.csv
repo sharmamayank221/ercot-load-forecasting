@@ -1,5 +1,5 @@
 model,recall,precision,F1,PR_AUC
 logistic,0.888,0.512,0.649,0.692
-random_forest,0.56,0.897,0.69,0.865
-xgboost,0.64,0.86,0.734,0.863
+random_forest,0.48,0.938,0.635,0.874
+xgboost,0.656,0.863,0.745,0.862
 seasonal_naive,0.152,0.202,0.174,
