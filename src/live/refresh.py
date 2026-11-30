@@ -14,7 +14,11 @@ Then run `python -m src.peak_days` and `python scripts/export_static.py` with ER
 Needs ERCOT_USER / ERCOT_PASS / ERCOT_KEY for the live ERCOT pull. Open-Meteo and Meteostat need no key.
 """
 import argparse
+import http.client
 import json
+import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -70,19 +74,80 @@ def pull_weather_obs(start, end):
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
 
 
-def pull_weather_forecast():
-    """Open-Meteo hourly forecast for today and tomorrow, local Texas time, same units as training."""
+UA = "ercot-load-forecasting (github.com/sharmamayank221/ercot-load-forecasting)"
+
+
+def get_json(url, tries=5, timeout=60):
+    """GET with retries and back-off (5, 10, 20, 40 s): shared CI machines get throttled or reset."""
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/geo+json, application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as e:
+            if i == tries - 1:
+                raise
+            wait = 5 * 2 ** i
+            print(f"  {url.split('?')[0]}: {e!r}; retry {i + 1}/{tries - 1} in {wait}s")
+            time.sleep(wait)
+
+
+def forecast_open_meteo():
+    """Open-Meteo hourly forecast for today and tomorrow, all eight stations in ONE request."""
+    zs = list(STATIONS)
+    q = urllib.parse.urlencode({"latitude": ",".join(str(STATIONS[z][1]) for z in zs),
+                                "longitude": ",".join(str(STATIONS[z][2]) for z in zs),
+                                "timezone": "America/Chicago", "forecast_days": 2,
+                                "hourly": "temperature_2m,dew_point_2m,relative_humidity_2m,wind_speed_10m,precipitation"})
+    res = get_json(f"https://api.open-meteo.com/v1/forecast?{q}")
+    res = res if isinstance(res, list) else [res]
     out = []
-    for z, (_, lat, lon) in STATIONS.items():
-        q = urllib.parse.urlencode({"latitude": lat, "longitude": lon, "timezone": "America/Chicago", "forecast_days": 2,
-                                    "hourly": "temperature_2m,dew_point_2m,relative_humidity_2m,wind_speed_10m,precipitation"})
-        with urllib.request.urlopen(f"https://api.open-meteo.com/v1/forecast?{q}", timeout=60) as r:
-            h = json.load(r)["hourly"]
+    for z, item in zip(zs, res):
+        h = item["hourly"]
         df = pd.DataFrame({"timestamp": pd.to_datetime(h["time"]), "temp": h["temperature_2m"], "dwpt": h["dew_point_2m"],
                            "rhum": h["relative_humidity_2m"], "wspd": h["wind_speed_10m"], "prcp": h["precipitation"]})
         df["zone"], df["DSTFlag"] = z, df.timestamp.duplicated()
         out.append(df)
     return pd.concat(out, ignore_index=True)
+
+
+def nws_frame(zone, periods):
+    """National Weather Service hourly periods -> the training units (degC, %, km/h, mm)."""
+    rows = []
+    for p in periods:
+        t = pd.Timestamp(p["startTime"]).tz_convert("America/Chicago").tz_localize(None)
+        temp = p.get("temperature")
+        temp_c = (temp - 32) * 5 / 9 if p.get("temperatureUnit", "F") == "F" and temp is not None else temp
+        mph = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", str(p.get("windSpeed", "")))]
+        rows.append({"timestamp": t, "temp": temp_c, "dwpt": (p.get("dewpoint") or {}).get("value"),
+                     "rhum": (p.get("relativeHumidity") or {}).get("value"),
+                     "wspd": mph[-1] * 1.609344 if mph else None,
+                     "prcp": 0.0})        # NWS hourly gives a rain chance, not an amount; the feature matters little
+    df = pd.DataFrame(rows)
+    df["zone"], df["DSTFlag"] = zone, df.timestamp.duplicated()
+    return df
+
+
+def forecast_nws():
+    """Fallback: hourly forecast from the US National Weather Service (api.weather.gov, free, no key)."""
+    out = []
+    for z, (_, lat, lon) in STATIONS.items():
+        pt = get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
+        fc = get_json(pt["properties"]["forecastHourly"])
+        out.append(nws_frame(z, fc["properties"]["periods"][:60]))
+    return pd.concat(out, ignore_index=True)
+
+
+def pull_weather_forecast():
+    """Tomorrow's hourly weather: Open-Meteo first, the National Weather Service if it fails."""
+    try:
+        fc = forecast_open_meteo()
+        print("weather forecast: Open-Meteo")
+    except Exception as e:                         # noqa: BLE001
+        print(f"Open-Meteo failed ({e!r}); using the National Weather Service")
+        fc = forecast_nws()
+        print("weather forecast: National Weather Service")
+    return fc
 
 
 def merge_weather(obs, fc):
