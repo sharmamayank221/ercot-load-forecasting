@@ -28,10 +28,13 @@ def daily_table():
     df = pd.read_parquet(MODEL_TABLE)
     df = df[~df.uri_flag]
     df["day"] = df.timestamp.dt.normalize()
-    sysload = df[df.zone == "northC"].groupby("day")["system_total_mw"].max().rename("peak_mw")
+    sys_rows = df[df.zone == "northC"]
+    hours = sys_rows.groupby("day")["system_total_mw"].count()
+    complete = hours[hours >= 23].index                 # a partly observed day would get a wrong peak and label
+    sysload = sys_rows.groupby("day")["system_total_mw"].max().rename("peak_mw").loc[complete]
     tmax = df.pivot_table(index="day", columns="zone", values="temp_f", aggfunc="max")
     tmax.columns = [f"tmax_{z}" for z in tmax.columns]
-    d = pd.concat([sysload, tmax], axis=1).reset_index()
+    d = pd.concat([sysload, tmax.reindex(complete)], axis=1).rename_axis("day").reset_index()
     d["month"], d["year"], d["dow"] = d.day.dt.month, d.day.dt.year, d.day.dt.dayofweek
     return d
 
@@ -74,8 +77,12 @@ def main():
     d.to_parquet(PEAK_TABLE, index=False)
     feats = (["peak_today", "peak_lag1", "peak_lag7", "peak_roll7", "cutoff_next",
               "gap_to_cutoff", "ratio_today", "dow_next", "month_next"] + [f"tmax_next_{z}" for z in ZONES])
-    train = d[d.day <= TRAIN_END]
-    test = d[d.day > TRAIN_END]              # 2025 + 2026
+    # live weather can have gaps (a station down for a day): skip those days rather than guess
+    ok = d[feats].notna().all(axis=1)
+    if (~ok).any():
+        print(f"skipping {int((~ok).sum())} day(s) with a missing input: {', '.join(str(x.date()) for x in d.day[~ok].head(5))}")
+    train = d[ok & (d.day <= TRAIN_END)]
+    test = d[ok & (d.day > TRAIN_END)]       # 2025 + 2026
     print(f"days: train {len(train)} (positives {train.y_next.mean():.1%}), "
           f"test {len(test)} (positives {test.y_next.mean():.1%})")
 
