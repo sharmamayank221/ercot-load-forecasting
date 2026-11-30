@@ -25,7 +25,7 @@ VAL_END = "2025-12-31 23:00"
 # day-ahead setting: lags must be >= 48 h so they are known when the forecast is issued
 LOAD_LAGS_H = [48, 168]
 BALANCE_POINT_F = 65.0      # degree-hour base temperature
-RANDOM_STATE = 42
+RANDOM_STATE = 78
 
 for _p in (DATA_PROCESSED, OUT_MODELS, OUT_REPORTS, OUT_FIGURES):
     _p.mkdir(parents=True, exist_ok=True)
